@@ -82,23 +82,40 @@ class DeviceOffline(SmartHomeError):
     pass
 
 
+NO_CLOUD_ENERGY = "Kasa cloud has no energy route for SMART.KASAPLUG"
+ENERGY_KEYS = ("watts", "volts", "amps", "kwh")
+
+
 @dataclass(frozen=True)
 class Energy:
-    watts: float
-    volts: float
-    amps: float
-    kwh: float
+    """A reading. Fields are None when the device was not measured; `reason` says why."""
+
+    watts: float | None
+    volts: float | None
+    amps: float | None
+    kwh: float | None
     on: bool | None = None
     raw: dict[str, Any] = field(default_factory=dict)
+    reason: str | None = None
+
+    @classmethod
+    def unavailable(
+        cls, reason: str, on: bool | None, raw: dict[str, Any] | None = None
+    ) -> "Energy":
+        return cls(None, None, None, None, on=on, raw=raw or {}, reason=reason)
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        row: dict[str, Any] = {
             "watts": self.watts,
             "volts": self.volts,
             "amps": self.amps,
             "kwh": self.kwh,
             "on": self.on,
         }
+        if self.reason is not None:
+            row["energy_supported"] = False
+            row["energy_reason"] = self.reason
+        return row
 
 
 @dataclass(frozen=True)
@@ -930,6 +947,13 @@ def parse_klap_state(payload: dict[str, Any]) -> tuple[Device, Energy]:
     usage = payload.get("get_energy_usage")
     if not isinstance(usage, dict):
         usage = {}
+    current = payload.get("get_current_power")
+    if not isinstance(current, dict):
+        current = {}
+    watts: float | None = None
+    volts: float | None = 0.0
+    amps: float | None = 0.0
+    kwh: float | None = 0.0
     if emeter.get("power_mw") is not None:
         watts = float(emeter.get("power_mw") or 0) / 1000.0
         volts = float(emeter.get("voltage_mv") or 0) / 1000.0
@@ -938,15 +962,9 @@ def parse_klap_state(payload: dict[str, Any]) -> tuple[Device, Energy]:
     elif usage.get("current_power") is not None:
         current_power = float(usage.get("current_power") or 0)
         watts = current_power / 1000.0 if current_power > 1000 else current_power
-        volts = 0.0
-        amps = 0.0
         kwh = float(usage.get("today_energy") or 0) / 1000.0
-    else:
-        current = payload.get("get_current_power")
-        watts = float((current or {}).get("current_power") or 0) if isinstance(current, dict) else 0.0
-        volts = 0.0
-        amps = 0.0
-        kwh = 0.0
+    elif current.get("current_power") is not None:
+        watts = float(current["current_power"])
     on = info.get("device_on")
     if on is None:
         on = info.get("relay_state")
@@ -963,14 +981,11 @@ def parse_klap_state(payload: dict[str, Any]) -> tuple[Device, Energy]:
             "path": "klap",
         },
     )
-    energy = Energy(
-        watts=watts,
-        volts=volts,
-        amps=amps,
-        kwh=kwh,
-        on=bool(on) if on is not None else None,
-        raw={"get_emeter_data": emeter, "get_energy_usage": usage},
-    )
+    raw = {"get_emeter_data": emeter, "get_energy_usage": usage}
+    power = bool(on) if on is not None else None
+    if watts is None:
+        return device, Energy.unavailable("device returned no energy data", on=power, raw=raw)
+    energy = Energy(watts=watts, volts=volts, amps=amps, kwh=kwh, on=power, raw=raw)
     return device, energy
 
 
@@ -1018,8 +1033,10 @@ def parse_local_state(
                 {"emeter": {"get_realtime": realtime}} if realtime else payload,
                 on=bool(on) if on is not None else None,
             )
-        except EnergyUnsupported:
-            energy = Energy(watts=0, volts=0, amps=0, kwh=0, on=bool(on) if on is not None else None)
+        except EnergyUnsupported as exc:
+            energy = Energy.unavailable(
+                f"no energy meter ({exc})", on=bool(on) if on is not None else None
+            )
         return device, energy
     device, energy = parse_klap_state(payload)
     if host:
@@ -2267,22 +2284,24 @@ class KasaCloudConnector:
         device = self._attach_host(device)
         if device.extras.get("app_server"):
             on = self._app_shadow_power(device)
-            return Energy(watts=0.0, volts=0.0, amps=0.0, kwh=0.0, on=on, raw={})
+            return Energy.unavailable(f"no LAN host; {NO_CLOUD_ENERGY}", on=on)
         if is_smart_kasa_device(device):
             host = host_for_device(self.config, device)
+            reason = f"no LAN host; {NO_CLOUD_ENERGY}"
             if host:
                 try:
                     _, energy = self._local_read(device)
                     return energy
-                except DeviceOffline:
+                except DeviceOffline as exc:
                     if device.online is False:
                         raise
-                except SmartHomeError:
-                    pass
+                    reason = f"LAN read failed ({_short_error(exc)}); {NO_CLOUD_ENERGY}"
+                except SmartHomeError as exc:
+                    reason = f"LAN read failed ({_short_error(exc)}); {NO_CLOUD_ENERGY}"
             elif device.online is False:
                 raise self._smart_without_host(device)
             on = self._app_shadow_power(device)
-            return Energy(watts=0.0, volts=0.0, amps=0.0, kwh=0.0, on=on, raw={})
+            return Energy.unavailable(reason, on=on)
         host = host_for_device(self.config, device)
         if host:
             try:
@@ -2301,10 +2320,10 @@ class KasaCloudConnector:
             on = None
         try:
             return normalize_emeter(payload, on=on)
-        except EnergyUnsupported:
+        except EnergyUnsupported as exc:
             if on is None:
                 raise
-            return Energy(watts=0.0, volts=0.0, amps=0.0, kwh=0.0, on=on, raw=payload)
+            return Energy.unavailable(f"no energy meter ({exc})", on=on, raw=payload)
 
 
 class HomeAssistantConnector:
@@ -2619,6 +2638,15 @@ def cycle_device(
     }
 
 
+def _short_error(exc: Exception, limit: int = 120) -> str:
+    text = " ".join(str(exc).split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _human_value(key: str, value: Any) -> Any:
+    return "n/a" if value is None and key in ENERGY_KEYS else value
+
+
 def _print(data: Any, as_json: bool) -> None:
     if as_json:
         json.dump(data, sys.stdout, indent=2, sort_keys=True)
@@ -2628,14 +2656,14 @@ def _print(data: Any, as_json: bool) -> None:
         for item in data:
             if isinstance(item, dict):
                 alias = item.get("alias") or item.get("name")
-                extras = {k: v for k, v in item.items() if k != "alias"}
+                extras = {k: _human_value(k, v) for k, v in item.items() if k != "alias"}
                 print(f"{alias}\t{json.dumps(extras, sort_keys=True)}")
             else:
                 print(item)
         return
     if isinstance(data, dict):
         for key, value in data.items():
-            print(f"{key}: {value}")
+            print(f"{key}: {_human_value(key, value)}")
         return
     print(data)
 
@@ -2683,14 +2711,6 @@ def energy_row(
         else:
             reading = connector.energy(device)
         row.update(reading.as_dict())
-        if (
-            reading.watts == 0
-            and reading.volts == 0
-            and reading.amps == 0
-            and reading.kwh == 0
-            and reading.on is not None
-        ):
-            row["energy_supported"] = False
     except EnergyUnsupported as exc:
         row["energy_error"] = str(exc)
         try:
