@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import socket
 import stat
 import subprocess
@@ -52,6 +53,9 @@ _SMART_FAMILY_PREFIX = "SMART."
 _INET_RE = re.compile(r"\binet(?:\s+addr:)?\s+(\d+\.\d+\.\d+\.\d+)")
 # ASUS guest VLANs for the isolated IoT SSID.
 DEFAULT_SCAN_CIDRS = ("192.168.101.0/24", "192.168.102.0/24")
+# DGX Spark hosts never serve as SSH scan hops (GRO-293). Matches the first DNS
+# label, so tailnet names (spark0.<tailnet>.ts.net) and ssh aliases (spark0-lan) count.
+_SPARK_HOP_RE = re.compile(r"^spark[01](?:-lan)?$")
 
 
 class SmartHomeError(Exception):
@@ -509,9 +513,9 @@ def load_config(
     cfg.scan_cidrs = parse_cidr_list(
         kasa.get("scan_cidrs") if "scan_cidrs" in kasa else kasa.get("extra_cidrs")
     )
-    cfg.scan_via = parse_cidr_list(kasa.get("scan_via"))
+    cfg.scan_via = [check_scan_hop(hop) for hop in parse_cidr_list(kasa.get("scan_via"))]
     for hop in parse_cidr_list(env.get("SMART_HOME_SCAN_VIA")):
-        if hop not in cfg.scan_via:
+        if check_scan_hop(hop) not in cfg.scan_via:
             cfg.scan_via.append(hop)
     cfg.kasa_password = resolve_secret(
         inline=kasa.get("password"),
@@ -700,6 +704,17 @@ def remember_host(config: AppConfig, device: Device, host: str | None) -> None:
         mac or None,
     )
     save_host_index(config.state_dir, config.hosts)
+
+
+def check_scan_hop(hop: str) -> str:
+    """Return *hop*, or raise ConfigError when it names spark0 or spark1."""
+    host = hop.rsplit("@", 1)[-1].strip().lower().rstrip(".")
+    if _SPARK_HOP_RE.match(host.split(".", 1)[0]):
+        raise ConfigError(
+            f"scan hop {hop!r} is a DGX Spark; smart-home never SSHes to spark0 or "
+            "spark1. Remove it from kasa.scan_via / SMART_HOME_SCAN_VIA."
+        )
+    return hop
 
 
 def parse_cidr_list(value: Any) -> list[str]:
@@ -1157,23 +1172,25 @@ def ssh_klap_json(
     payload: dict[str, Any],
     timeout: float = 60.0,
 ) -> dict[str, Any]:
-    """Run REMOTE_KLAP_AGENT on *hop*. Password travels on stdin, never argv."""
+    """Run REMOTE_KLAP_AGENT on *hop*. Password travels on stdin, never argv.
+
+    ssh joins its trailing arguments into one string for the remote shell, so the
+    remote command is sent pre-quoted as a single argument.
+    """
+    check_scan_hop(hop)
+    remote = shlex.join(
+        [
+            "bash",
+            "-lc",
+            'py="$HOME/.cache/smart-home/venv/bin/python"; '
+            'if [ ! -x "$py" ]; then py=python3; fi; '
+            'exec "$py" -u -c "$0"',
+            REMOTE_KLAP_AGENT,
+        ]
+    )
     try:
         result = subprocess.run(
-            [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=8",
-                hop,
-                "bash",
-                "-lc",
-                'py="$HOME/.cache/smart-home/venv/bin/python"; '
-                'if [ ! -x "$py" ]; then py=python3; fi; '
-                'exec "$py" -u -c "$0"',
-                REMOTE_KLAP_AGENT,
-            ],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", hop, remote],
             input=json.dumps(payload),
             capture_output=True,
             text=True,
