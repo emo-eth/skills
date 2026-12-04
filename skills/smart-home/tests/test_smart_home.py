@@ -1214,7 +1214,7 @@ class TestSetup(unittest.TestCase):
                         "[kasa]",
                         'username = "old@b.c"',
                         'password = "old"',
-                        'scan_via = ["spark0"]',
+                        'scan_via = ["192.0.2.5"]',
                     ]
                 )
                 + "\n",
@@ -1224,7 +1224,7 @@ class TestSetup(unittest.TestCase):
             sh.write_local_config(path, username="new@b.c", password="new")
             again = sh.load_config(path, environ={})
             self.assertEqual(again.kasa_username, "new@b.c")
-            self.assertEqual(again.scan_via, ["spark0"])
+            self.assertEqual(again.scan_via, ["192.0.2.5"])
 
 
 class TestCliSafety(unittest.TestCase):
@@ -1730,17 +1730,68 @@ class TestScanVia(unittest.TestCase):
                         "[kasa]",
                         'username = "a@b.c"',
                         'password = "secret"',
-                        'scan_via = ["spark0"]',
+                        'scan_via = ["192.0.2.5"]',
                     ]
                 )
                 + "\n",
                 encoding="utf-8",
             )
             path.chmod(0o600)
-            cfg = sh.load_config(path, environ={"SMART_HOME_SCAN_VIA": "edge,spark0"})
-            self.assertEqual(cfg.scan_via, ["spark0", "edge"])
+            cfg = sh.load_config(path, environ={"SMART_HOME_SCAN_VIA": "edge,192.0.2.5"})
+            self.assertEqual(cfg.scan_via, ["192.0.2.5", "edge"])
             hops = sh.scan_via_for(cfg)
-            self.assertEqual(hops, ["spark0", "edge"])
+            self.assertEqual(hops, ["192.0.2.5", "edge"])
+
+    def test_refuses_spark_hops(self):
+        for hop in (
+            "spark0",
+            "spark1",
+            "SPARK0",
+            "spark1-lan",
+            "user@spark0",
+            "spark0.example.ts.net",
+            "spark1.example.ts.net.",
+        ):
+            with self.subTest(hop=hop):
+                with self.assertRaisesRegex(sh.ConfigError, "never SSHes to spark0 or spark1"):
+                    sh.check_scan_hop(hop)
+        for hop in ("192.0.2.5", "iot-hop", "spark2", "sparkwatch", "user@192.0.2.6"):
+            with self.subTest(hop=hop):
+                self.assertEqual(sh.check_scan_hop(hop), hop)
+
+    def test_load_config_refuses_spark_hop_from_file_and_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            path.write_text('[kasa]\nusername = "a@b.c"\nscan_via = ["spark0"]\n', encoding="utf-8")
+            with self.assertRaisesRegex(sh.ConfigError, "'spark0' is a DGX Spark"):
+                sh.load_config(path, environ={})
+            path.write_text('[kasa]\nusername = "a@b.c"\nscan_via = ["192.0.2.5"]\n', encoding="utf-8")
+            with self.assertRaisesRegex(sh.ConfigError, "spark1.example.ts.net"):
+                sh.load_config(
+                    path, environ={"SMART_HOME_SCAN_VIA": "192.0.2.6,spark1.example.ts.net"}
+                )
+
+    def test_cli_exits_2_with_clear_error_for_spark_hop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            path.write_text('[kasa]\nusername = "a@b.c"\nscan_via = ["spark1"]\n', encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                code = sh.main(["--config", str(path), "--json", "status", "Media Rack"])
+            self.assertEqual(code, 2)
+            self.assertIn("never SSHes to spark0 or spark1", err.getvalue())
+
+    def test_ssh_klap_json_refuses_spark_before_running_ssh(self):
+        def fake_run(*args, **kwargs):
+            raise AssertionError("ssh must not run for a Spark hop")
+
+        original = sh.subprocess.run
+        sh.subprocess.run = fake_run
+        try:
+            with self.assertRaises(sh.ConfigError):
+                sh.ssh_klap_json("spark0.example.ts.net", {"cmd": "read", "host": "192.0.2.10"})
+        finally:
+            sh.subprocess.run = original
 
     def test_host_is_directly_reachable_uses_local_ifaces_only(self):
         cidrs = sh.local_ipv4_cidrs()
@@ -1755,7 +1806,7 @@ class TestScanVia(unittest.TestCase):
             cfg = sh.AppConfig(path=Path(tmp) / "unused.toml", state_dir=Path(tmp))
             cfg.kasa_username = "user@example.com"
             cfg.kasa_password = "pw"
-            cfg.scan_via = ["spark0"]
+            cfg.scan_via = ["192.0.2.5"]
 
             class ViaLocal(FakeLocal):
                 def discover(self, username, password, cidrs=None):
@@ -1784,14 +1835,14 @@ class TestScanVia(unittest.TestCase):
             self.assertEqual(found[0].extras["host"], "192.168.101.20")
             loaded = sh.load_host_index(Path(tmp))
             self.assertEqual(loaded["sparks"], "192.168.101.20")
-            self.assertEqual(local.reads[0]["via"], "spark0")
+            self.assertEqual(local.reads[0]["via"], "192.0.2.5")
 
     def test_energy_uses_via_when_host_not_local(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = sh.AppConfig(path=Path(tmp) / "unused.toml", state_dir=Path(tmp))
             cfg.kasa_username = "user@example.com"
             cfg.kasa_password = "pw"
-            cfg.scan_via = ["spark0"]
+            cfg.scan_via = ["192.0.2.5"]
             sh.index_host(cfg.hosts, "192.168.101.20", "Sparks")
 
             class ViaLocal(FakeLocal):
@@ -1828,7 +1879,7 @@ class TestScanVia(unittest.TestCase):
             finally:
                 sh.host_is_directly_reachable = original
             self.assertAlmostEqual(reading.watts, 206.6)
-            self.assertEqual(local.reads[0]["via"], "spark0")
+            self.assertEqual(local.reads[0]["via"], "192.0.2.5")
             self.assertEqual(local.reads[0]["host"], "192.168.101.20")
 
     def test_ssh_klap_json_keeps_password_on_stdin(self):
@@ -1848,19 +1899,23 @@ class TestScanVia(unittest.TestCase):
         sh.subprocess.run = fake_run
         try:
             payload = sh.ssh_klap_json(
-                "spark0",
+                "192.0.2.5",
                 {"cmd": "read", "host": "192.168.101.20", "username": "u", "password": "s3cret"},
             )
         finally:
             sh.subprocess.run = original
         self.assertEqual(payload["host"], "192.168.101.20")
         call = seen[0]
-        self.assertEqual(call["argv"][0], "ssh")
-        self.assertIn("spark0", call["argv"])
-        self.assertNotIn("s3cret", call["argv"])
+        argv = call["argv"]
+        self.assertEqual(argv[0], "ssh")
+        self.assertEqual(argv[-2], "192.0.2.5")
+        self.assertNotIn("s3cret", argv)
         self.assertIn("s3cret", call["input"])
-        self.assertIn("bash", call["argv"])
-        self.assertTrue(any("venv/bin/python" in str(a) for a in call["argv"]))
+        # ssh hands the remote shell one string; it must split back into bash -lc <script> <agent>.
+        remote = sh.shlex.split(argv[-1])
+        self.assertEqual(remote[:2], ["bash", "-lc"])
+        self.assertIn("venv/bin/python", remote[2])
+        self.assertEqual(remote[3], sh.REMOTE_KLAP_AGENT)
 
 
 
