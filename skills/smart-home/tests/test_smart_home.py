@@ -571,6 +571,93 @@ class TestKasaAppServer(unittest.TestCase):
                     connector.set_power.assert_not_called()
 
 
+class TestUnmeasuredEnergy(unittest.TestCase):
+    """GRO-173: unmeasured energy is null with a reason, never synthetic 0.0."""
+
+    def _connector(self, tmp, local=None):
+        cfg = sh.AppConfig(path=Path(tmp) / "config.toml", state_dir=Path(tmp))
+        cfg.kasa_username = "user@example.com"
+        cfg.kasa_password = "pw"
+        connector = sh.KasaCloudConnector(cfg, transport=FakeTransport([]), local=local)
+        connector._app_shadow_power = lambda device: True
+        return connector
+
+    def _smart(self, **extras):
+        return sh.Device("kasa", "kp1", "PC", model="KP125M(US)", online=True,
+                         extras={"deviceType": "SMART.KASAPLUG", **extras})
+
+    def test_smart_plug_without_host_is_null_with_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            connector = self._connector(tmp)
+            for device in (self._smart(), self._smart(app_server=True)):
+                with self.subTest(extras=device.extras):
+                    row = sh.energy_row(connector, device)
+                    for key in ("watts", "volts", "amps", "kwh"):
+                        self.assertIsNone(row[key])
+                    self.assertIs(row["on"], True)
+                    self.assertIs(row["energy_supported"], False)
+                    self.assertIn("no LAN host", row["energy_reason"])
+                    self.assertIn("no energy route", row["energy_reason"])
+
+    def test_smart_plug_failed_lan_read_is_null_with_reason(self):
+        class FailingLocal(FakeLocal):
+            def read(self, host, username, password):
+                raise sh.SmartHomeError("KLAP handshake failed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            connector = self._connector(tmp, local=FailingLocal())
+            reading = connector.energy(self._smart(host="192.0.2.10"))
+            self.assertIsNone(reading.watts)
+            self.assertIn("LAN read failed (KLAP handshake failed)", reading.reason)
+
+    def test_real_reading_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            connector = self._connector(tmp, local=FakeLocal())
+            row = sh.energy_row(connector, self._smart(host="192.0.2.10"))
+            self.assertAlmostEqual(row["watts"], 206.6)
+            self.assertAlmostEqual(row["kwh"], 4.399)
+            self.assertNotIn("energy_supported", row)
+            self.assertNotIn("energy_reason", row)
+
+    def test_real_zero_watts_is_not_unsupported(self):
+        reading = sh.Energy(watts=0.0, volts=121.0, amps=0.0, kwh=0.0, on=False)
+        row = reading.as_dict()
+        self.assertEqual(row["watts"], 0.0)
+        self.assertNotIn("energy_supported", row)
+
+    def test_klap_state_without_energy_is_null(self):
+        _, energy = sh.parse_klap_state(
+            {"get_device_info": {"nickname": "UEM=", "device_on": True}}
+        )
+        self.assertIsNone(energy.watts)
+        self.assertTrue(energy.on)
+        self.assertEqual(energy.reason, "device returned no energy data")
+
+    def test_cli_json_null_and_human_na(self):
+        device = self._smart()
+        reading = sh.Energy.unavailable("no LAN host; test", on=True)
+        connector = Mock()
+        connector.energy.return_value = reading
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            cfg.write_text("", encoding="utf-8")
+            with patch.object(sh, "resolve_target", return_value=(connector, device, None)):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(sh.main(["--config", str(cfg), "--json", "energy", "PC"]), 0)
+                row = json.loads(out.getvalue())
+                self.assertIsNone(row["watts"])
+                self.assertIs(row["energy_supported"], False)
+                self.assertEqual(row["energy_reason"], "no LAN host; test")
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(sh.main(["--config", str(cfg), "energy", "PC"]), 0)
+                text = out.getvalue()
+                self.assertIn("watts: n/a", text)
+                self.assertIn("kwh: n/a", text)
+                self.assertNotIn("0.0", text)
+
+
 class KasaCloudRouter:
     """Fake TP-Link legacy cloud + app-server. Counts logins; rejects listed tokens."""
 
@@ -1500,7 +1587,8 @@ class TestKlapSmart(unittest.TestCase):
         self.assertEqual(device.alias, "Mix Cubes")
         self.assertEqual(device.extras["host"], "192.168.50.10")
         self.assertFalse(energy.on)
-        self.assertEqual(energy.watts, 0)
+        self.assertIsNone(energy.watts)
+        self.assertIn("no energy meter", energy.reason)
 
     def test_host_cache_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1573,7 +1661,8 @@ class TestKlapSmart(unittest.TestCase):
             device = connector.resolve("Mix Cubes")
             reading = connector.energy(device)
             self.assertFalse(reading.on)
-            self.assertEqual(reading.watts, 0.0)
+            self.assertIsNone(reading.watts)
+            self.assertEqual(reading.as_dict()["energy_supported"], False)
 
 
 
